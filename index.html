@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Document</title>
+
+    <script type="module" src="https://cdn.jsdelivr.net/gh/starfederation/datastar@1.0.0-RC.6/bundles/datastar.js"></script>
+</head>
+<body data-init="@get('/update')">
+    <h1 id="title">Hello</h1>
+
+    <form data-on:submit="@post('/submit', {contentType: 'form'})">
+        <input name="name" type="text">
+        <button type="submit">Ajouter</button>
+    </form>
+
+    <input type="text" id="input">
+
+    <textarea id="something-unique" data-bind:foo></textarea>
+
+    <button id="btn">click</button>
+
+    <table>
+        <thead>
+            <tr>
+                <th>Numéro</th>
+            </tr>
+        </thead>
+        <tbody id="content">
+            {{ range . }}
+                <tr>
+                    <td>{{ . }}</td>
+                </tr>
+            {{ end }}
+        </tbody>
+    </table>
+</body>
+</html>
