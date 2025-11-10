@@ -1,181 +1,116 @@
 package main
 
 import (
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 	"bytes"
-	"fmt"
 	"html/template"
-	"log"
 	"net/http"
-	"sync"
+	"context"
 
 	"github.com/starfederation/datastar-go/datastar"
+	"github.com/lobre/eventbus"
 )
 
-type Pool struct {
-	mu           sync.RWMutex
-	rooms        map[string]map[int]*datastar.ServerSentEventGenerator
-	names        []string
-	nextClientId int
-}
-
-func NewPool() *Pool {
-	return &Pool{
-		rooms:        make(map[string]map[int]*datastar.ServerSentEventGenerator),
-		nextClientId: 0,
-	}
-}
-
-func (p *Pool) Add(room string, sse *datastar.ServerSentEventGenerator) int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if _, ok := p.rooms[room]; !ok {
-		p.rooms[room] = make(map[int]*datastar.ServerSentEventGenerator)
-	}
-
-	p.nextClientId++
-	clientId := p.nextClientId
-
-	p.rooms[room][clientId] = sse
-	return clientId
-}
-
-func (p *Pool) Remove(room string, clientId int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if clients, ok := p.rooms[room]; ok {
-		delete(clients, clientId)
-		if 0 == len(clients) {
-			delete(p.rooms, room)
-		}
-	}
-}
-
-func (p *Pool) Updatef(name string) {
-	log.Println("Updating")
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	p.names = append(p.names, name)
-
-	log.Println(p.names)
-
-	renderedIndex, err := renderIndex(p.names)
-	if nil != err {
-		log.Println(err.Error())
-		return
-	}
-
-	for _, sse := range p.rooms["default"] {
-		sse.PatchElements(renderedIndex)
-	}
-
-	renderedDashboard, err := renderDashboard(len(p.names))
-	if nil != err {
-		log.Println(err.Error())
-		return
-	}
-
-	for _, sse := range p.rooms["dashboard"] {
-		sse.PatchElements(renderedDashboard)
-	}
-}
-
-var pool Pool = *NewPool()
+var bus eventbus.Bus
 
 func main() {
-	mux := http.NewServeMux()
+	events, err := eventbus.LoadFromFile("events.json")
+	if err != nil  {
+		panic(err)
+	}
 
+	bus = eventbus.NewBus(events)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mux := http.NewServeMux()
 	mux.HandleFunc("GET /", handleIndex)
-	mux.HandleFunc("GET /dashboard", handleDashboard)
 	mux.HandleFunc("GET /update", handleUpdate)
 	mux.HandleFunc("POST /submit", handleSubmit)
 
-	http.ListenAndServe(":8080", mux)
+	srv := &http.Server{
+		Addr:    ":8080",
+		Handler: mux,
+	}
+
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			panic(err)
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	<-stop
+
+	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := srv.Shutdown(ctx); err != nil {
+		panic(err)
+	}
+
+	if err := eventbus.SaveToFile(bus.Events(), "events.json"); err != nil {
+		panic(err)
+	}
 }
 
 func handleIndex(w http.ResponseWriter, r *http.Request) {
-	tmpl := template.Must(template.New("index.html").ParseFiles("index.html"))
-
-	err := tmpl.Execute(w, pool.names)
-	if nil != err {
-		panic(err)
-	}
+	w.Header().Set("Content-Type", "text/html")
+	w.Write([]byte(renderFromBus()))
 }
 
-func handleDashboard(w http.ResponseWriter, r *http.Request) {
-	tmpl := template.Must(template.New("dashboard.html").ParseFiles("dashboard.html"))
-
-	err := tmpl.Execute(w, len(pool.names))
-	if nil != err {
-		panic(err)
-	}
-}
 
 func handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		log.Println("Form error")
-		return
+		panic(err)
 	}
 
-	name := r.FormValue("name")
-	fmt.Println(name)
-	pool.Updatef(name)
+	ev := eventbus.Event{
+		ID:        time.Now().Format(time.RFC3339Nano),
+		Timestamp: time.Now().UTC(),
+		Type:      r.FormValue("name"),
+	}
+
+	if err := bus.Publish(r.Context(), ev); err != nil {
+		panic(err)
+	}
 }
 
 func handleUpdate(w http.ResponseWriter, r *http.Request) {
-	room := r.URL.Query().Get("room")
+	sse := datastar.NewSSE(w, r)
+	sse.PatchElements(renderFromBus())
 
-	if room == "" {
-		room = "default"
+	sub, err := bus.Subscribe(eventbus.SubscribeOptions{})
+	if err != nil {
+		panic(err)
 	}
 
-	sse := datastar.NewSSE(w, r)
-	clientId := pool.Add(room, sse)
-	defer pool.Remove(room, clientId)
-
-	log.Printf("New SSE connexion: room=%s id=%d", room, clientId)
-
-	switch room {
-	case "dashboard":
-		renderedDashboard, err := renderDashboard(len(pool.names))
-		if nil != err {
-			panic(err)
-		}
-		sse.PatchElements(renderedDashboard)
-	default:
-		renderedIndex, err := renderIndex(pool.names)
-		if nil != err {
-			panic(err)
-		}
-		sse.PatchElements(renderedIndex)
+	for _ = range sub.C {
+		sse.PatchElements(renderFromBus())
 	}
 
 	<-sse.Context().Done()
-
-	log.Printf("SSE connexion closed: room=%s id=%d", room, clientId)
 }
 
-func renderIndex(names []string) (string, error) {
+func renderFromBus() string {
+	var names []string
+
+	for _, ev := range bus.Events().All() {
+		names = append(names, ev.Type)
+	}
+
 	var buf bytes.Buffer
 
 	tmpl := template.Must(template.New("index.html").ParseFiles("index.html"))
 	if err := tmpl.Execute(&buf, names); nil != err {
-		return "", err
+		return ""
 	}
 
-	return buf.String(), nil
+	return buf.String()
 }
 
-func renderDashboard(namesCount int) (string, error) {
-	var buf bytes.Buffer
-
-	tmpl := template.Must(template.New("dashboard.html").ParseFiles("dashboard.html"))
-	if err := tmpl.Execute(&buf, namesCount); nil != err {
-		return "", err
-	}
-
-	return buf.String(), nil
-}
