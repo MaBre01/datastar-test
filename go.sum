@@ -14,6 +14,8 @@ github.com/klauspost/compress v1.18.0/go.mod h1:2Pp+KzxcywXVXMr50+X0Q/Lsb43OQHYW
 github.com/klauspost/pgzip v1.2.6/go.mod h1:Ch1tH69qFZu15pkjo5kYi6mth2Zzwzt50oCQKQE9RUs=
 github.com/lobre/eventbus v0.0.0-20251111145655-39bc79da0cd6 h1:jDTRHLfc4mQ2M3BH1rwHMp/UyxQl6RTfva6WpuuBxF4=
 github.com/lobre/eventbus v0.0.0-20251111145655-39bc79da0cd6/go.mod h1:4gX7oQsuxaSPrM+LSHgENN4LsqB1lSdUxTh7FwEvJh8=
+github.com/lobre/eventbus v0.0.0-20251117160430-d85876496b74 h1:Wfk1AW0Rg6MvMquxZ6sMomNyHUPmr2eAAnZhnr4vxcc=
+github.com/lobre/eventbus v0.0.0-20251117160430-d85876496b74/go.mod h1:4gX7oQsuxaSPrM+LSHgENN4LsqB1lSdUxTh7FwEvJh8=
 github.com/pierrec/lz4/v4 v4.1.18 h1:xaKrnTkyoqfh1YItXl56+6KJNVYWlEEPuAQW9xsplYQ=
 github.com/pierrec/lz4/v4 v4.1.18/go.mod h1:gZWDp/Ze/IJXGXf23ltt2EXimqmTUXEy0GFuRQyBid4=
 github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=

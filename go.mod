@@ -3,7 +3,7 @@ module datastar-test
 go 1.25.3
 
 require (
-	github.com/lobre/eventbus v0.0.0-20251111145655-39bc79da0cd6
+	github.com/lobre/eventbus v0.0.0-20251117160430-d85876496b74
 	github.com/starfederation/datastar-go v1.0.3
 )
 
