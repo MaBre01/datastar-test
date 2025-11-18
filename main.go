@@ -8,6 +8,9 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -15,18 +18,71 @@ import (
 	"github.com/starfederation/datastar-go/datastar"
 )
 
-var bus *eventbus.Bus
+type projection struct {
+	mu    sync.RWMutex
+	names []string
+}
+
+func (p *projection) Apply(e eventbus.Event) {
+	name, ok := e.Payload.(string)
+	if !ok {
+		return
+	}
+
+	p.mu.Lock()
+	p.names = append(p.names, strings.ToUpper(name))
+	p.mu.Unlock()
+
+	if _, err := bus.Publish("refresh", "ProjectionUpdated", bus.LastID(), nil); err != nil {
+		log.Printf("failed to publish refresh event: %v", err)
+	}
+}
+
+func (p *projection) renderHTML() string {
+	p.mu.RLock()
+	names := append([]string(nil), p.names...)
+	p.mu.RUnlock()
+
+	tmpl, err := template.ParseFiles("index.html")
+	if err != nil {
+		log.Printf("failed to parse template: %v", err)
+		return ""
+	}
+
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, names); err != nil {
+		log.Printf("failed to execute template: %v", err)
+		return ""
+	}
+
+	return buf.String()
+}
+
+var (
+	bus  *eventbus.Bus
+	proj projection
+)
 
 func main() {
-	// Initialize bus, loading events from disk if the file exists.
-	b, err := eventbus.NewFromFile("events.json")
+	var err error
+	bus, err = eventbus.NewFromFile("events.json")
 	if err != nil {
 		log.Printf("failed to load events.json, starting with empty bus: %v", err)
-		b = eventbus.New()
+		bus = eventbus.New()
 	} else {
 		log.Printf("initialized bus from events.json")
 	}
-	bus = b
+
+	sub, err := bus.Subscribe("names", 0, eventbus.BufferDefault)
+	if err != nil {
+		log.Fatalf("failed to subscribe projection: %v", err)
+	}
+
+	go func() {
+		for e := range sub.C {
+			proj.Apply(e)
+		}
+	}()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /", handleIndex)
@@ -38,17 +94,16 @@ func main() {
 		Handler: mux,
 	}
 
-	// Start HTTP server.
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("ListenAndServe error: %v", err)
 		}
 	}()
 
-	// Graceful shutdown on SIGINT / SIGTERM.
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
+
 	log.Printf("shutting down...")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -67,9 +122,9 @@ func main() {
 	log.Printf("bye")
 }
 
-// handleIndex renders the current state from the event log.
+// handleIndex renders the current state from the projection.
 func handleIndex(w http.ResponseWriter, r *http.Request) {
-	html := renderFromBus()
+	html := proj.renderHTML()
 	if html == "" {
 		http.Error(w, "failed to render", http.StatusInternalServerError)
 		return
@@ -92,11 +147,7 @@ func handleSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Topic "names", type "NameSubmitted", payload is the name string.
-	ev := eventbus.NewEvent("names", "NameSubmitted", name)
-
-	if err := bus.Publish(r.Context(), ev); err != nil {
-		log.Printf("failed to publish event: %v", err)
+	if _, err := bus.Publish("names", "NameSubmitted", bus.LastID(), name); err != nil {
 		http.Error(w, "failed to publish event", http.StatusInternalServerError)
 		return
 	}
@@ -107,12 +158,11 @@ func handleSubmit(w http.ResponseWriter, r *http.Request) {
 func handleUpdate(w http.ResponseWriter, r *http.Request) {
 	sse := datastar.NewSSE(w, r)
 
-	sse.PatchElements(renderFromBus())
+	fromID := parseLastEventID(r)
 
-	// Buffer size 1: "refresh semantics" (we only care that something changed).
-	sub, err := bus.Subscribe("names", 1)
+	// Buffer size 1: "refresh semantics" (only keep latest refresh event).
+	sub, err := bus.Subscribe("refresh", fromID, 1)
 	if err != nil {
-		log.Printf("failed to subscribe: %v", err)
 		http.Error(w, "failed to subscribe", http.StatusInternalServerError)
 		return
 	}
@@ -125,39 +175,30 @@ func handleUpdate(w http.ResponseWriter, r *http.Request) {
 		case <-ctx.Done():
 			// Client disconnected / SSE closed.
 			return
-		case _, ok := <-sub.C:
+		case evt, ok := <-sub.C:
 			if !ok {
 				// Subscription was closed.
 				return
 			}
-			sse.PatchElements(renderFromBus())
+			if html := proj.renderHTML(); html != "" {
+				eventID := strconv.FormatUint(evt.ID, 10)
+				if err := sse.PatchElements(html, datastar.WithPatchElementsEventID(eventID)); err != nil {
+					return
+				}
+			}
 		}
 	}
 }
 
-// renderFromBus builds the HTML from the current list of names in the event log.
-func renderFromBus() string {
-	var names []string
+func parseLastEventID(r *http.Request) uint64 {
+	last := r.Header.Get("Last-Event-ID")
+	if last == "" {
+		return bus.LastID()
+	}
 
-	// Replay all "names" events and collect the payloads.
-	bus.ForEachEvent("names", func(e eventbus.Event) {
-		if name, ok := e.Payload.(string); ok {
-			names = append(names, name)
-		}
-	})
-
-	tmpl, err := template.ParseFiles("index.html")
+	id, err := strconv.ParseUint(last, 10, 64)
 	if err != nil {
-		log.Printf("failed to parse template: %v", err)
-		return ""
+		return bus.LastID()
 	}
-
-	var buf bytes.Buffer
-	if err := tmpl.Execute(&buf, names); err != nil {
-		log.Printf("failed to execute template: %v", err)
-		return ""
-	}
-
-	return buf.String()
+	return id
 }
-
